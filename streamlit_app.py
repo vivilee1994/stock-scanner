@@ -657,7 +657,7 @@ def render_sidebar() -> dict[str, Any]:
             index=1 if pool_config["enabled"] else 0,
             key="scan_scope",
             help="「自選股清單」最快（數十秒）；「＋全市場候選池」會把台股上市＋上櫃全部個股"
-            "（約 2000 檔）或美股 yfinance 熱門榜（約 400 檔）一起掃，第一次約需數分鐘。",
+            "（約 2000 檔）或美股全市場普通股（約 5500 檔，NYSE／NASDAQ）一起掃，第一次約需數分鐘。",
         )
         use_universe = SCOPE_OPTIONS[scope]
         status = universe.cache_status(market, float(pool_config["cache_hours"]))
@@ -673,7 +673,7 @@ def render_sidebar() -> dict[str, Any]:
         if st.button(
             "🔄 更新候選池清單",
             width="stretch",
-            help="立刻重新抓取台股代號清單／美股熱門榜（不必等 24 小時快取過期）",
+            help="立刻重新抓取台股代號清單／美股全市場代號目錄（不必等 24 小時快取過期）",
         ):
             with st.spinner(f"正在更新{market_label}候選池清單…"):
                 refreshed = universe.get_universe(market, pool_config, force=True)
@@ -836,7 +836,7 @@ def main() -> None:
                         scope_label = f"自選股清單＋候選池（+{len(pool):,} 檔）"
             with st.spinner(
                 f"正在拉取 {len(tickers):,} 檔{market_label}資料並計算指標…"
-                "（自選股約 10～60 秒；含全市場首次約需 1～5 分鐘，10 分鐘內重複按直接吃頁面快取）"
+                "（自選股約 10～60 秒；含全市場首次約需 1～12 分鐘，10 分鐘內重複按直接吃頁面快取）"
             ):
                 results = run_scan(market, tuple(tickers), tuple(sorted(names.items())))
             st.session_state["scan"] = {

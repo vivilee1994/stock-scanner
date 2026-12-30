@@ -17,7 +17,7 @@
 | `indicators.py` | 技術指標純函式：SMA、均線斜率、True Range、ADX(14)（Wilder）、布林通道、KD(5,3,3)、MACD(10,20,10)、5 日均線轉折波、量能倍數、`add_indicators` 一次補齊 |
 | `fetcher.py` | yfinance 批次拉取、本機 pickle 快取（預設 6 小時）、過期快取備援、股票名稱查詢 |
 | `screener.py` | 市場參數 `MarketConfig`、六大分類判斷、候選標籤、7 步門檻（`passes_pipeline_gate`）、排序、自選股讀寫、候選池整合、命令列入口 |
-| `universe.py` | 候選池代號清單：美股用 `yf.screen`（yfinance 內建 screener）、台股用 TWSE／TPEx 公開清單（只取代號與名稱，不含價格）；另抓期交所個股期貨標的清單（`load_tw_stock_futures`） |
+| `universe.py` | 候選池代號清單：美股用 NASDAQ Trader 公開代號目錄（`nasdaqlisted.txt`／`otherlisted.txt`，全市場普通股；抓不到時退回 `yf.screen` 熱門 screener）、台股用 TWSE／TPEx 公開清單（只取代號與名稱，不含價格）；另抓期交所個股期貨標的清單（`load_tw_stock_futures`） |
 | `pipeline.py` | 朱家泓 7 步進場檢核（趨勢→位置→K 線→均線→量價→指標→決策彙總，純 Boolean 條件、無 AI，**是多方訊號的正式門檻**） |
 | `notifier.py` | Telegram 推播（規則格式、4096 字元自動分段、重試、失敗只記 log） |
 | `streamlit_app.py` | Streamlit 選股頁面（表格、K 線圖、明細、7 步進場檢核） |
@@ -225,24 +225,29 @@ watchlist:
 Streamlit 頁面的掃描範圍在左側「**掃描範圍**」可選：
 
 - `自選股清單`：只掃 `settings.yaml` 的 24 檔，最快（數十秒）。
-- `自選股清單＋全市場候選池`：和每日排程一樣掃全市場（台股約 2,000 檔、美股約 460 檔），
+- `自選股清單＋全市場候選池`：和每日排程一樣掃全市場（台股約 2,000 檔、美股約 5,500 檔），
   預設選這個（跟 `universe.enabled` 連動）。下方會顯示「台股候選池：2,002 檔｜清單更新時間 …」，
   按「🔄 更新候選池清單」可立刻重抓，不必等 24 小時快取過期。
 - 掃完後結果上方的說明列會寫明「掃描範圍：…｜共掃 N 檔」，可據此確認這次到底是掃了全市場還是只有自選股。
 
 | 市場 | 候選池來源 | 實測檔數 | 實測時間 |
 | --- | --- | --- | --- |
-| 美股 | `yfinance` 內建 screener：`yf.screen("most_actives")`、`day_gainers`、`growth_technology_stocks`、`undervalued_large_caps`、`small_cap_gainers` | 約 460 檔 | 抓清單 3 秒＋下載約 1 分鐘 |
+| 美股 | NASDAQ Trader 公開代號目錄 `nasdaqlisted.txt`（NASDAQ）＋ `otherlisted.txt`（NYSE／NYSE American 等）的全市場普通股（自動排除 ETF、權證、單位、特別股、公司債） | 約 5,500 檔 | 抓清單約 2 秒＋下載約 6～10 分鐘（本機實測 200 檔 13 秒） |
 | 台股 | TWSE「上市公司基本資料」（`t187ap03_L`）＋ TPEx「上櫃公司基本資料」（`mopsfin_t187ap03_O`）的 4 碼股票代號 | 約 2,000 檔（上市 1,096＋上櫃 906） | 抓清單 0.3 秒＋下載約 4.5 分鐘 |
 
-- **資料源合規**：台股那兩個 OpenAPI 只取「公司代號＋簡稱」的靜態名單，**完全不含價格**；
-  K 線、成交量、成交金額全部仍由 `fetcher.py`（yfinance）取得。
-- 候選池名單會快取在 `.cache/universe/`（預設 24 小時，`cache_hours` 可調），
-  抓不到時自動退回自選股清單，不會讓每日排程失敗。
-- **怎麼確認有沒有掃到全市場**：① 終端機 log 會印「台股候選池加入 1,978 檔（自選股 24 檔 → 合計 2,002 檔）」；
-  ② `.cache/universe/tw.json` 有 2,002 筆、`.cache/ohlcv/` 內對應數量的 `.TW.pkl`／`.TWO.pkl`；
+- 美股備援：`us_source: all` 抓不到代號目錄時，會自動退回 `yfinance` 內建 screener
+  （`yf.screen("most_actives")`、`day_gainers`、`growth_technology_stocks`、
+  `undervalued_large_caps`、`small_cap_gainers`，約 460 檔）；想固定用熱門股模式就把
+  `us_source` 改成 `screeners`（下載約 1 分鐘）。
+- **資料源合規**：台股那兩個 OpenAPI 與 NASDAQ Trader 代號目錄都只取「代號＋名稱」的靜態名單，
+  **完全不含價格**；K 線、成交量、成交金額全部仍由 `fetcher.py`（yfinance）取得。
+- 候選池名單會快取在 `.cache/universe/`（預設 24 小時，`cache_hours` 可調；美股全市場是
+  `us_all.json`、熱門 screener 是 `us.json`），抓不到時自動退回自選股清單，不會讓每日排程失敗。
+- **怎麼確認有沒有掃到全市場**：① 終端機 log 會印「美股候選池加入 5,515 檔（自選股 24 檔 → 合計 5,539 檔）」
+  ／「台股候選池加入 1,978 檔（自選股 24 檔 → 合計 2,002 檔）」；
+  ② `.cache/universe/us_all.json`、`.cache/universe/tw.json` 的筆數、`.cache/ohlcv/` 內對應數量的 `.pkl`；
   ③ Streamlit 結果上方的「掃描範圍：…｜共掃 N 檔」；④ GitHub Actions 執行 log 同 ①。
-- GitHub Actions 的 `timeout-minutes` 已加大到 45 分鐘，足夠台股全市場全掃。
+- GitHub Actions 的 `timeout-minutes` 已加大到 45 分鐘，足夠台股＋美股全市場全掃。
 
 ### 個股期貨標記（📜期貨，台股限定）
 
@@ -260,6 +265,7 @@ Streamlit 頁面的掃描範圍在左側「**掃描範圍**」可選：
 ```yaml
 universe:
   enabled: true             # false = 只掃自選股清單
+  us_source: all            # all = 美股全市場代號目錄（約 5,500 檔）；screeners = yfinance 熱門 screener（約 460 檔）
   us_screeners: [most_actives, day_gainers, growth_technology_stocks, undervalued_large_caps, small_cap_gainers]
   us_screen_count: 250      # 每個 screener 取幾檔（Yahoo 上限約 250）
   tw_markets: [listed, otc] # 上市＋上櫃；只想要上市就改成 [listed]

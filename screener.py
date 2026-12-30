@@ -1101,6 +1101,7 @@ def resolve_watchlist(
 #: 候選池設定預設值（對應 settings.yaml 的 ``universe`` 區塊）
 UNIVERSE_DEFAULTS: dict[str, Any] = {
     "enabled": True,
+    "us_source": universe.US_SOURCE,
     "us_screeners": list(universe.US_SCREENERS),
     "us_screen_count": universe.US_SCREEN_COUNT,
     "tw_markets": list(universe.TW_MARKETS),
@@ -1127,6 +1128,8 @@ def get_universe_config(settings: dict[str, Any]) -> dict[str, Any]:
             config[str(key)] = value
 
     config["enabled"] = bool(config.get("enabled", True))
+    source = str(config.get("us_source") or universe.US_SOURCE).strip().lower()
+    config["us_source"] = source if source in universe.US_SOURCES else universe.US_SOURCE
     for key in ("us_screen_count", "top_n"):
         try:
             config[key] = int(config.get(key, UNIVERSE_DEFAULTS[key]) or 0)

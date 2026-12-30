@@ -2,8 +2,11 @@
 
 兩種來源，**價格資料一律仍由** :mod:`fetcher` **（yfinance）取得**：
 
-- **美股**：``yfinance`` 內建 screener（``yf.screen``）抓當日熱門／強勢股清單，
-  100% 使用 yfinance，不需要任何 API Key。
+- **美股**：NASDAQ Trader 公開代號目錄（``nasdaqlisted.txt``／``otherlisted.txt``），
+  **只取代號與名稱（完全不含價格資料）**，涵蓋 NYSE／NASDAQ／NYSE American 等
+  全市場普通股，自動排除 ETF、權證、單位、權利、特別股、公司債等非普通股。
+  另保留 ``yfinance`` 內建 screener（``yf.screen``）熱門股清單當備援
+  （``us_source: screeners`` 時改回只用 screener）。
 - **台股**：TWSE／TPEx 公開 OpenAPI 的「上市公司基本資料」與「上櫃公司基本資料」，
   **只取公司代號與簡稱（完全不含價格資料）**，再組出 ``.TW``／``.TWO`` 代碼。
 
@@ -52,6 +55,52 @@ US_SCREENERS: tuple[str, ...] = (
 )
 #: 每個美股 screener 取幾檔（Yahoo 端上限約 250）
 US_SCREEN_COUNT: int = 250
+#: 美股全市場代號目錄：NASDAQ 上市（只含代號與名稱，不含價格）
+US_NASDAQ_LISTED_URL = "https://www.nasdaqtrader.com/dynamic/symdir/nasdaqlisted.txt"
+#: 美股全市場代號目錄：其他交易所（NYSE／NYSE American／Arca／BZX 等，只含代號與名稱）
+US_OTHER_LISTED_URL = "https://www.nasdaqtrader.com/dynamic/symdir/otherlisted.txt"
+#: 美股全市場代號清單的快取鍵（``.cache/universe/us_all.json``）
+US_ALL_CACHE_KEY = "us_all"
+#: 美股候選池來源下拉選項：``all``＝全市場代號目錄、``screeners``＝yfinance 熱門 screener
+US_SOURCE_ALL = "all"
+US_SOURCE_SCREENERS = "screeners"
+US_SOURCES: tuple[str, ...] = (US_SOURCE_ALL, US_SOURCE_SCREENERS)
+#: 美股候選池預設來源（全市場，不再只掃熱門股）
+US_SOURCE: str = US_SOURCE_ALL
+#: 美股非普通股名稱關鍵字（權證、單位、權利、特別股、公司債、ETF／封閉型基金…）
+US_EXCLUDED_NAME_PATTERN = re.compile(
+    r"(warrant|\brights?\b|\bunits?\b|preferred|%|\bnotes?\b|\bbonds?\b|"
+    r"subordinat|senior\s+(?:notes?|secured|unsecured|debt|bonds?|debentures?)|"
+    r"debenture|\bETNs?\b|exchange[- ]traded|closed[- ]end|\bfunds?\b|"
+    r"contingent value|when[- ]issued|synthetic\s+fixed[- ]income|structured\s+repackaged|"
+    r"\bstrats\b|\bcertificates?\b)",
+    re.I,
+)
+#: 美國存託憑證（ADR／ADS）是普通股的一種，要保留（不能因含 depositary shares 被排除）
+US_ADR_PATTERN = re.compile(r"american deposi(?:tary|tory) shares?", re.I)
+#: 名稱裡的 ADR／ADS 尾巴（含後面的「each representing …」說明）
+US_ADR_TAIL_PATTERN = re.compile(r"american\s+deposi(?:tary|tory)\b.*$", re.I)
+#: 美股名稱尾巴（「- Common Stock」「Class A Ordinary Shares」等）清理用
+US_NAME_TAIL_PATTERN = re.compile(
+    r"(?:\s*-\s*|\s+)(?:class\s+[a-z]\s+)?(?:common\s+(?:stock|shares?)|ordinary\s+shares?|"
+    r"shares?|stock|american\s+deposi(?:tary|tory)\s+shares?|ads|adss|"
+    r"new\s+york\s+registry\s+shares|registered\s+shares|limited\s+voting\s+shares?|"
+    r"shares\s+of\s+beneficial\s+(?:interest|ownership)|capital\s+stock|"
+    r"class\s+[a-z]\s+(?:shares?|common|capital\s+stock))(?:\s+new)?\s*$",
+    re.I,
+)
+#: 美股名稱裡的「, $0.0001 par value」「, no par value」尾巴
+US_NAME_PAR_VALUE_PATTERN = re.compile(
+    r",?\s*(?:no|\$\s?[\d.]+|\d[\d.]*)\s+par\s+value.*$", re.I
+)
+#: 美股名稱裡的「Class A」單獨尾巴（「Common Stock Class A」）
+US_NAME_CLASS_PATTERN = re.compile(r"\s+class\s+[a-z]\.?$", re.I)
+#: 美股名稱裡的「Sponsored ADR representing 10」尾巴
+US_NAME_ADR_WORD_PATTERN = re.compile(
+    r"\s+(?:sponsored\s+)?(?:ADR|ADS|ADSs?)\.?(?:\s+representing\b.*)?$", re.I
+)
+#: 美股名稱括號補充說明（「(Each representing 1 Common Share)」等）
+US_NAME_PAREN_PATTERN = re.compile(r"\s*\([^)]*\)\s*")
 #: 台股預設抓哪些市場
 TW_MARKETS: tuple[str, ...] = ("listed", "otc")
 #: 台股股票代號（4 碼數字，ETF 為 6 碼含英文字母，會被排除）
@@ -67,6 +116,11 @@ REQUEST_HEADERS: dict[str, str] = {
 HTML_HEADERS: dict[str, str] = {
     "User-Agent": "Mozilla/5.0 (compatible; stock-scanner/1.0)",
     "Accept": "text/html,application/xhtml+xml",
+}
+#: 抓純文字清單（NASDAQ Trader 代號目錄）時使用的標頭
+TEXT_HEADERS: dict[str, str] = {
+    "User-Agent": "Mozilla/5.0 (compatible; stock-scanner/1.0)",
+    "Accept": "text/plain,*/*",
 }
 #: 期交所表格的列與儲存格樣式
 _TABLE_ROW_PATTERN = re.compile(r"<tr[^>]*>(.*?)</tr>", re.S | re.I)
@@ -117,6 +171,25 @@ def load_cache(market: str, ttl_hours: float = CACHE_TTL_HOURS) -> dict[str, str
     return {str(key): str(value) for key, value in data.items() if key}
 
 
+def _resolve_cache_key(market: str) -> str:
+    """把市場代碼轉成實際使用的快取鍵。
+
+    美股全市場清單的快取鍵是 ``us_all``（``us`` 是 yfinance screener 的清單）；
+    全市場快取存在時優先回報它，沒有時才退回 ``us``。
+
+    Args:
+        market: ``TW`` 或 ``US``。
+
+    Returns:
+        實際的快取鍵。
+    """
+    key = str(market).strip().lower()
+    if key == "us":
+        if _cache_path(US_ALL_CACHE_KEY).exists() or not _cache_path("us").exists():
+            return US_ALL_CACHE_KEY
+    return key
+
+
 def cache_status(market: str, ttl_hours: float = CACHE_TTL_HOURS) -> dict[str, Any] | None:
     """回傳候選池快取摘要（供 UI 與 log 顯示「目前幾檔、何時更新」）。
 
@@ -130,7 +203,7 @@ def cache_status(market: str, ttl_hours: float = CACHE_TTL_HOURS) -> dict[str, A
         ``{"count": 檔數, "updated": "YYYY-MM-DD HH:MM", "stale": 是否已過期}``；
         沒有快取檔或讀取失敗時回傳 None。
     """
-    path = _cache_path(market)
+    path = _cache_path(_resolve_cache_key(market))
     try:
         if not path.exists():
             return None
@@ -247,6 +320,102 @@ def parse_us_quotes(quotes: Iterable[dict[str, Any]]) -> dict[str, str]:
     return result
 
 
+def clean_us_name(name: str) -> str:
+    """把美股代號目錄的名稱清乾淨（只影響顯示，不改代號）。
+
+    例：``"Apple Inc. - Common Stock"`` → ``"Apple Inc."``、
+    ``"Alphabet Inc. - Class C Capital Stock"`` → ``"Alphabet Inc."``、
+    ``"Ambev S.A. American Depositary Shares (Each representing 1 Common Share)"``
+    → ``"Ambev S.A."``；沒有可清理的尾巴時原樣保留。
+
+    Args:
+        name: 代號目錄的原始證券名稱。
+
+    Returns:
+        清理後的名稱；原始名稱為空時回傳空字串。
+    """
+    text = re.sub(r"\s+", " ", str(name or "")).strip()
+    if not text:
+        return ""
+    text = US_NAME_PAREN_PATTERN.sub(" ", text).strip()
+    if " - " in text:  # NASDAQ 格式：「公司名 - 證券類別」
+        text = text.rsplit(" - ", 1)[0].strip()
+    adr = US_ADR_TAIL_PATTERN.search(text)
+    if adr and adr.start() > 0:  # 切掉「American Depositary Shares each representing …」
+        text = text[: adr.start()].strip(" -,;")
+    text = US_NAME_ADR_WORD_PATTERN.sub("", text).strip(" -,;")
+    text = re.sub(r"\s+representing\b.*$", "", text, flags=re.I).strip(" -,;")
+    text = US_NAME_PAR_VALUE_PATTERN.sub("", text).strip(" -,;")
+    for _ in range(3):  # 有些名稱尾巴會疊兩層（Class A Common Stock）
+        cleaned = US_NAME_TAIL_PATTERN.sub("", text).strip(" -,;")
+        if cleaned == text:
+            break
+        text = cleaned
+    text = US_NAME_CLASS_PATTERN.sub("", text).strip(" -,;")
+    text = US_NAME_TAIL_PATTERN.sub("", text).strip(" -,;")
+    return text.strip(" -,;") or str(name).strip()
+
+
+def _parse_directory_rows(text: str) -> list[dict[str, str]]:
+    """解析 NASDAQ Trader 代號目錄（``|`` 分隔、首列為表頭、末列為建立時間）。
+
+    Args:
+        text: 目錄檔全文。
+
+    Returns:
+        每列一個 dict（鍵為表頭欄位名稱、值已去除前後空白）。
+    """
+    lines = str(text or "").splitlines()
+    if not lines:
+        return []
+    header = [cell.strip() for cell in lines[0].split("|")]
+    if "Security Name" not in header:
+        return []
+    rows: list[dict[str, str]] = []
+    for line in lines[1:]:
+        if not line.strip() or line.startswith("File Creation Time"):
+            continue
+        cells = line.split("|")
+        if len(cells) < len(header):
+            cells = cells + [""] * (len(header) - len(cells))
+        rows.append({header[index]: cells[index].strip() for index in range(len(header))})
+    return rows
+
+
+def parse_us_symbol_directory(text: str) -> dict[str, str]:
+    """解析 NASDAQ Trader 的美股代號目錄（``nasdaqlisted.txt``／``otherlisted.txt``）。
+
+    只取代號與名稱，**完全不含價格資料**；排除 ETF、測試代碼與非普通股
+    （權證／單位／權利／特別股／公司債／封閉型基金…），並把 NYSE 類別股寫法
+    （``BRK.B``）轉成 yfinance 使用的 ``BRK-B``。
+
+    Args:
+        text: 目錄檔全文（兩種格式靠表頭自動辨識）。
+
+    Returns:
+        ``{代碼: 名稱}``；空白或格式不符時回傳空字典。
+    """
+    result: dict[str, str] = {}
+    for row in _parse_directory_rows(text):
+        symbol = str(row.get("Symbol") or row.get("ACT Symbol") or "").strip().upper()
+        if not symbol or "$" in symbol:  # 含 $ 為特別股／債券等非普通股代碼
+            continue
+        symbol = symbol.replace(".", "-")
+        if not US_SYMBOL_PATTERN.match(symbol):
+            continue
+        if str(row.get("Test Issue", "")).strip().upper() == "Y":
+            continue
+        if str(row.get("ETF", "")).strip().upper() == "Y":
+            continue
+        name = str(row.get("Security Name", "")).strip()
+        if US_EXCLUDED_NAME_PATTERN.search(name):
+            continue
+        if "depositary shares" in name.lower() and not US_ADR_PATTERN.search(name):
+            continue  # 特別股的信託憑證，不是普通股；ADR／ADS 則保留
+        result.setdefault(symbol, clean_us_name(name) or symbol)
+    return result
+
+
 def _cell_text(html: str) -> str:
     """把表格儲存格內的 HTML 去掉標籤與多餘空白。"""
     return re.sub(r"\s+", "", _HTML_TAG_PATTERN.sub("", html or ""))
@@ -314,6 +483,24 @@ def _get_json(url: str) -> Any:
         return None
 
 
+def _get_text(url: str) -> str | None:
+    """向公開資料端點取得純文字（NASDAQ Trader 代號目錄）。
+
+    Args:
+        url: 資料端點網址。
+
+    Returns:
+        回應內容文字；任何錯誤回傳 None。
+    """
+    try:
+        response = requests.get(url, timeout=REQUEST_TIMEOUT_SECONDS, headers=TEXT_HEADERS)
+        response.raise_for_status()
+        return response.text
+    except Exception as exc:
+        logger.warning("取得 %s 失敗：%s", url, exc)
+        return None
+
+
 def fetch_tw_universe(
     markets: Iterable[str] = TW_MARKETS,
     use_cache: bool = True,
@@ -353,6 +540,55 @@ def fetch_tw_universe(
     return items
 
 
+def fetch_us_all_universe(
+    use_cache: bool = True,
+    ttl_hours: float = CACHE_TTL_HOURS,
+) -> dict[str, str]:
+    """取得美股全市場代號清單（NASDAQ Trader 公開代號目錄，不含任何價格資料）。
+
+    下載 ``nasdaqlisted.txt``（NASDAQ）與 ``otherlisted.txt``（NYSE／NYSE American 等）
+    兩個公開目錄，只取代號與名稱；成功後寫入 ``.cache/universe/us_all.json``
+    （預設快取 24 小時）。下載失敗時退回舊快取，完全沒有資料時回傳空字典，
+    呼叫端會改用 :func:`fetch_us_universe`（yfinance 熱門 screener）。
+
+    Args:
+        use_cache: 是否使用候選池快取。
+        ttl_hours: 快取有效時數。
+
+    Returns:
+        ``{代碼: 名稱}``；全部失敗且無舊快取時回傳空字典。
+    """
+    if use_cache:
+        cached = load_cache(US_ALL_CACHE_KEY, ttl_hours)
+        if cached:
+            logger.info("美股候選池（全市場）：使用快取 %d 檔", len(cached))
+            return cached
+
+    items: dict[str, str] = {}
+    failed = 0
+    for url in (US_NASDAQ_LISTED_URL, US_OTHER_LISTED_URL):
+        parsed = parse_us_symbol_directory(_get_text(url) or "")
+        logger.info("美股代號目錄「%s」：%d 檔", url.rsplit("/", 1)[-1], len(parsed))
+        if not parsed:
+            failed += 1
+        for symbol, name in parsed.items():
+            items.setdefault(symbol, name)
+
+    stale = load_cache(US_ALL_CACHE_KEY, ttl_hours=1e9)
+    if failed and stale:  # 有一份目錄抓不到時，先用舊快取補齊，避免只掃到半個市場
+        logger.warning("美股代號目錄有 %d 份抓不到，用過期快取補齊", failed)
+        for symbol, name in stale.items():
+            items.setdefault(symbol, name)
+
+    if items:
+        save_cache(US_ALL_CACHE_KEY, items)
+        return items
+
+    if stale:
+        logger.warning("美股全市場代號清單下載失敗，改用過期快取 %d 檔", len(stale))
+    return stale or {}
+
+
 def fetch_us_universe(
     screeners: Iterable[str] = US_SCREENERS,
     count: int = US_SCREEN_COUNT,
@@ -360,6 +596,9 @@ def fetch_us_universe(
     ttl_hours: float = CACHE_TTL_HOURS,
 ) -> dict[str, str]:
     """取得美股熱門／強勢候選池（使用 yfinance 內建 screener）。
+
+    全市場代號目錄（:func:`fetch_us_all_universe`）抓不到時的備援；
+    ``us_source: screeners`` 時也會走這條路徑。
 
     Args:
         screeners: 要查詢的 screener 名稱清單（見 ``yfinance.screener``）。
@@ -443,6 +682,9 @@ def get_universe(
 ) -> dict[str, str]:
     """依設定取得指定市場的候選池清單。
 
+    美股預設走全市場代號目錄（``us_source: all``），抓不到時自動退回
+    yfinance 熱門 screener；``us_source: screeners`` 則直接只用 screener。
+
     Args:
         market: ``TW`` 或 ``US``。
         config: 設定檔 ``universe`` 區塊（可省略，全部使用預設值）。
@@ -456,6 +698,15 @@ def get_universe(
     key = str(market).strip().upper()
 
     if key == "US":
+        source = str(settings.get("us_source") or US_SOURCE).strip().lower()
+        if source not in US_SOURCES:
+            logger.warning("未知的美股候選池來源：%s，改用 %s", source, US_SOURCE)
+            source = US_SOURCE
+        if source == US_SOURCE_ALL:
+            items = fetch_us_all_universe(use_cache=not force, ttl_hours=ttl_hours)
+            if items:
+                return items
+            logger.warning("美股全市場代號清單取得失敗，退回 yfinance screener 熱門股清單")
         screeners = tuple(settings.get("us_screeners") or US_SCREENERS)
         count = int(settings.get("us_screen_count") or US_SCREEN_COUNT)
         return fetch_us_universe(screeners, count, use_cache=not force, ttl_hours=ttl_hours)

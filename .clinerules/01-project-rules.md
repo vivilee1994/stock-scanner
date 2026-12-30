@@ -2,7 +2,7 @@
 
 ## 硬約束（必須遵守，違反即視為錯誤）
 - 所有推播訊息、頁面文字、程式碼註解、README 全部用繁體中文，禁止簡體中文。
-- 數據源只用 yfinance，禁止引入任何需要 API Key 或付費的數據源。唯一例外：候選池的「代號清單」可用 TWSE／TPEx 公開 OpenAPI，但**只能取代號與公司簡稱，禁止取任何價格／成交量資料**（價格一律由 yfinance 取得）；美股候選池用 yfinance 內建 screener（`yf.screen`）。
+- 數據源只用 yfinance，禁止引入任何需要 API Key 或付費的數據源。唯一例外：候選池的「代號清單」可用 TWSE／TPEx 公開 OpenAPI 與 NASDAQ Trader 公開代號目錄（`nasdaqlisted.txt`／`otherlisted.txt`），但**只能取代號與名稱，禁止取任何價格／成交量資料**（價格一律由 yfinance 取得）；美股候選池預設用全市場代號目錄，抓不到時退回 yfinance 內建 screener（`yf.screen`）。
 - 定時任務只用 GitHub Actions（公開倉庫），禁止使用需要付費的雲端服務。
 - 推播只用 Telegram Bot API，禁止使用 LINE Notify（已停止服務）。
 - 美股代碼直接寫（AAPL），台股上市加 .TW（2330.TW），上櫃加 .TWO。

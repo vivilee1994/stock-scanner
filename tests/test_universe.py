@@ -59,6 +59,87 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(parsed["BRK-B"], "BRK-B")  # 沒有名稱時退回代號
         self.assertEqual(len(parsed), 2)
 
+    def test_clean_us_name_strips_share_class_suffix(self) -> None:
+        self.assertEqual(universe.clean_us_name("Apple Inc. - Common Stock"), "Apple Inc.")
+        self.assertEqual(
+            universe.clean_us_name("Alphabet Inc. - Class C Capital Stock"), "Alphabet Inc."
+        )
+        self.assertEqual(
+            universe.clean_us_name("AbbVie Inc. Common Stock"), "AbbVie Inc."
+        )
+        self.assertEqual(
+            universe.clean_us_name(
+                "Ambev S.A. American Depositary Shares (Each representing 1 Common Share)"
+            ),
+            "Ambev S.A.",
+        )
+        self.assertEqual(universe.clean_us_name("Advance Auto Parts Inc."), "Advance Auto Parts Inc.")
+        self.assertEqual(
+            universe.clean_us_name("Costamare Inc. Common Stock $0.0001 par value"), "Costamare Inc."
+        )
+        self.assertEqual(
+            universe.clean_us_name("CBRE Group Inc Common Stock Class A"), "CBRE Group Inc"
+        )
+        self.assertEqual(
+            universe.clean_us_name(
+                "New Oriental Education & Technology Group, Inc. Sponsored ADR representing 10"
+            ),
+            "New Oriental Education & Technology Group, Inc.",
+        )
+        self.assertEqual(
+            universe.clean_us_name(
+                "Alibaba Group Holding Limited American Depositary Shares each representing eight"
+            ),
+            "Alibaba Group Holding Limited",
+        )
+        self.assertEqual(universe.clean_us_name(""), "")
+
+    def test_parse_us_symbol_directory_nasdaq_format(self) -> None:
+        text = "\n".join(
+            [
+                "Symbol|Security Name|Market Category|Test Issue|Financial Status|Round Lot Size|ETF|NextShares",
+                "AAPL|Apple Inc. - Common Stock|Q|N|N|100|N|N",
+                "QQQ|Invesco QQQ Trust|Q|N|N|100|Y|N",  # ETF（ETF=Y）要排除
+                "AACIW|Armada Acquisition Corp. III - Warrant|S|N|N|100|N|N",  # 權證
+                "AACIU|Armada Acquisition Corp. III - Units|S|N|N|100|N|N",  # 單位
+                "ZZZT|Test Company - Common Stock|Q|Y|N|100|N|N",  # Test Issue=Y
+                "TSM|Taiwan Semiconductor Manufacturing Company Ltd. - American Depositary Shares|N|N|N|100|N|N",
+                "File Creation Time: 1230202610:01|||||||",
+            ]
+        )
+        parsed = universe.parse_us_symbol_directory(text)
+        self.assertEqual(parsed["AAPL"], "Apple Inc.")
+        self.assertEqual(parsed["TSM"], "Taiwan Semiconductor Manufacturing Company Ltd.")
+        self.assertNotIn("QQQ", parsed)
+        self.assertNotIn("AACIW", parsed)
+        self.assertNotIn("AACIU", parsed)
+        self.assertNotIn("ZZZT", parsed)
+
+    def test_parse_us_symbol_directory_other_listed_format(self) -> None:
+        text = "\n".join(
+            [
+                "ACT Symbol|Security Name|Exchange|CQS Symbol|ETF|Round Lot Size|Test Issue|NASDAQ Symbol",
+                "JPM|JPMorgan Chase & Co. Common Stock|N|JPM|N|100|N|JPM",
+                "BRK.B|Berkshire Hathaway Inc. Class B Common Stock|N|BRK.B|N|1|N|BRK.B",
+                "ACGLN|Arch Capital Group Ltd. - Depositary Shares, each Representing a 1/1,000th Interest in a 4.550% Non-Cumulative Preferred Share|N|ACGLN|N|100|N|ACGLN",
+                "ADAMG|Adamas Trust, Inc. - 9.125% Senior Notes Due 2030|N|ADAMG|N|100|N|ADAMG",
+                "GOOD|Gladstone Commercial Corporation - Real Estate Investment Trust|N|GOOD|N|100|N|GOOD",
+                "PFFD$|某特別股|N|PFFD$|N|100|N|PFFD$",
+                "File Creation Time: 1230202610:01|||||||",
+            ]
+        )
+        parsed = universe.parse_us_symbol_directory(text)
+        self.assertEqual(parsed["JPM"], "JPMorgan Chase & Co.")
+        self.assertEqual(parsed["BRK-B"], "Berkshire Hathaway Inc.")  # BRK.B → yfinance 用的 BRK-B
+        self.assertEqual(parsed["GOOD"], "Gladstone Commercial Corporation")
+        self.assertNotIn("ACGLN", parsed)  # 特別股的存託憑證
+        self.assertNotIn("ADAMG", parsed)  # 公司債
+        self.assertNotIn("PFFD$", parsed)  # 含 $ 的非普通股代碼
+
+    def test_parse_us_symbol_directory_garbage_returns_empty(self) -> None:
+        self.assertEqual(universe.parse_us_symbol_directory(""), {})
+        self.assertEqual(universe.parse_us_symbol_directory("<html>維護中</html>"), {})
+
 
 class CacheTests(unittest.TestCase):
     """候選池快取的讀寫與 TTL。"""
@@ -96,6 +177,15 @@ class CacheTests(unittest.TestCase):
         stale = universe.cache_status("tw", ttl_hours=0.0)
         self.assertTrue(stale["stale"] if stale else False)
 
+    def test_cache_status_prefers_us_all_cache(self) -> None:
+        universe.save_cache("us", {"AAPL": "蘋果"})  # 舊的熱門 screener 快取
+        universe.save_cache(universe.US_ALL_CACHE_KEY, {"AAPL": "Apple Inc.", "JPM": "JPMorgan"})
+        status = universe.cache_status("US")
+        assert status is not None
+        self.assertEqual(status["count"], 2)
+        self.assertEqual(universe._resolve_cache_key("US"), universe.US_ALL_CACHE_KEY)
+        self.assertEqual(universe._resolve_cache_key("TW"), "tw")
+
 
 class FetchTests(unittest.TestCase):
     """抓取流程：快取優先、失敗時回傳空字典、合併多個來源。"""
@@ -126,6 +216,50 @@ class FetchTests(unittest.TestCase):
         with mock.patch.object(universe.yf, "screen", side_effect=RuntimeError("boom")):
             self.assertEqual(universe.fetch_us_universe(("most_actives",), use_cache=False), {})
 
+    def test_us_all_universe_merges_both_directories_and_caches(self) -> None:
+        nasdaq = (
+            "Symbol|Security Name|Market Category|Test Issue|Financial Status|Round Lot Size|ETF|NextShares\n"
+            "AAPL|Apple Inc. - Common Stock|Q|N|N|100|N|N\n"
+            "File Creation Time: 1230202610:01|||||||"
+        )
+        other = (
+            "ACT Symbol|Security Name|Exchange|CQS Symbol|ETF|Round Lot Size|Test Issue|NASDAQ Symbol\n"
+            "JPM|JPMorgan Chase & Co. Common Stock|N|JPM|N|100|N|JPM\n"
+            "File Creation Time: 1230202610:01|||||||"
+        )
+        with mock.patch.object(universe, "_get_text", side_effect=[nasdaq, other]) as getter:
+            first = universe.fetch_us_all_universe()
+            second = universe.fetch_us_all_universe()
+        self.assertEqual(getter.call_count, 2)  # 第二次吃快取，不再下載
+        self.assertEqual(first, {"AAPL": "Apple Inc.", "JPM": "JPMorgan Chase & Co."})
+        self.assertEqual(first, second)
+        self.assertEqual(universe.load_cache(universe.US_ALL_CACHE_KEY), first)
+
+    def test_us_all_universe_returns_empty_when_download_fails(self) -> None:
+        with mock.patch.object(universe, "_get_text", return_value=None):
+            self.assertEqual(universe.fetch_us_all_universe(use_cache=False), {})
+
+    def test_us_all_universe_falls_back_to_stale_cache(self) -> None:
+        universe.save_cache(universe.US_ALL_CACHE_KEY, {"AAPL": "Apple Inc."})
+        with mock.patch.object(universe, "_get_text", return_value=None):
+            self.assertEqual(
+                universe.fetch_us_all_universe(ttl_hours=0.0), {"AAPL": "Apple Inc."}
+            )
+
+    def test_us_all_universe_fills_partial_failure_from_stale_cache(self) -> None:
+        universe.save_cache(universe.US_ALL_CACHE_KEY, {"AAPL": "Apple Inc.", "JPM": "JPMorgan"})
+        nasdaq = (
+            "Symbol|Security Name|Market Category|Test Issue|Financial Status|Round Lot Size|ETF|NextShares\n"
+            "NVDA|NVIDIA Corporation - Common Stock|Q|N|N|100|N|N\n"
+            "File Creation Time: 1230202610:01|||||||"
+        )
+        with mock.patch.object(universe, "_get_text", side_effect=[nasdaq, None]):
+            items = universe.fetch_us_all_universe(ttl_hours=0.0)
+        self.assertEqual(
+            items,
+            {"NVDA": "NVIDIA Corporation", "AAPL": "Apple Inc.", "JPM": "JPMorgan"},
+        )
+
     def test_tw_universe_merges_listed_and_otc(self) -> None:
         listed = [{"公司代號": "2330", "公司簡稱": "台積電"}]
         otc = [{"SecuritiesCompanyCode": "6488", "CompanyAbbreviation": "環球晶"}]
@@ -147,12 +281,40 @@ class FetchTests(unittest.TestCase):
 
     def test_get_universe_dispatches_by_market(self) -> None:
         with mock.patch.object(universe, "fetch_us_universe", return_value={"AAPL": "蘋果"}) as us:
-            self.assertEqual(universe.get_universe("US", {"us_screen_count": 50}), {"AAPL": "蘋果"})
+            self.assertEqual(
+                universe.get_universe("US", {"us_source": "screeners", "us_screen_count": 50}),
+                {"AAPL": "蘋果"},
+            )
         self.assertEqual(us.call_args.args[1], 50)
         with mock.patch.object(universe, "fetch_tw_universe", return_value={}) as tw:
             universe.get_universe("TW", {"tw_markets": ["listed"]})
         self.assertEqual(tw.call_args.args[0], ("listed",))
         self.assertEqual(universe.get_universe("JP", {}), {})
+
+    def test_get_universe_us_defaults_to_full_market_directory(self) -> None:
+        with mock.patch.object(
+            universe, "fetch_us_all_universe", return_value={"AAPL": "Apple Inc."}
+        ) as full, mock.patch.object(universe, "fetch_us_universe") as screeners:
+            self.assertEqual(universe.get_universe("US", {}), {"AAPL": "Apple Inc."})
+        self.assertEqual(full.call_args.kwargs["use_cache"], True)
+        screeners.assert_not_called()
+
+    def test_get_universe_us_falls_back_to_screeners(self) -> None:
+        with mock.patch.object(
+            universe, "fetch_us_all_universe", return_value={}
+        ), mock.patch.object(
+            universe, "fetch_us_universe", return_value={"NVDA": "NVIDIA"}
+        ) as screeners:
+            self.assertEqual(universe.get_universe("US", {"us_source": "all"}), {"NVDA": "NVIDIA"})
+        screeners.assert_called_once()
+
+    def test_get_universe_us_unknown_source_falls_back_to_all(self) -> None:
+        with mock.patch.object(
+            universe, "fetch_us_all_universe", return_value={"AAPL": "Apple Inc."}
+        ) as full, mock.patch.object(universe, "fetch_us_universe") as screeners:
+            self.assertEqual(universe.get_universe("US", {"us_source": "korea"}), {"AAPL": "Apple Inc."})
+        full.assert_called_once()
+        screeners.assert_not_called()
 
     def test_get_universe_force_skips_cache(self) -> None:
         with mock.patch.object(
@@ -174,6 +336,7 @@ class ScanTargetTests(unittest.TestCase):
         self.assertTrue(config["enabled"])
         self.assertEqual(config["top_n"], 20)
         self.assertEqual(config["tw_markets"], list(universe.TW_MARKETS))
+        self.assertEqual(config["us_source"], universe.US_SOURCE_ALL)
 
     def test_universe_config_overrides_and_coerces(self) -> None:
         config = screener.get_universe_config(
@@ -181,6 +344,7 @@ class ScanTargetTests(unittest.TestCase):
                 "universe": {
                     "enabled": False,
                     "top_n": "5",
+                    "us_source": "SCREENERS",
                     "us_screeners": ["day_gainers"],
                     "tw_markets": "listed,otc",
                 }
@@ -188,8 +352,13 @@ class ScanTargetTests(unittest.TestCase):
         )
         self.assertFalse(config["enabled"])
         self.assertEqual(config["top_n"], 5)
+        self.assertEqual(config["us_source"], "screeners")
         self.assertEqual(config["us_screeners"], ["day_gainers"])
         self.assertEqual(config["tw_markets"], ["listed", "otc"])
+
+    def test_universe_config_unknown_us_source_falls_back(self) -> None:
+        config = screener.get_universe_config({"universe": {"us_source": "korea"}})
+        self.assertEqual(config["us_source"], universe.US_SOURCE_ALL)
 
     def test_resolve_scan_targets_merges_watchlist_first(self) -> None:
         settings = {"watchlist": {"tw": {"2330.TW": "台積電"}}, "universe": {"enabled": True}}

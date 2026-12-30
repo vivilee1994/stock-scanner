@@ -30,7 +30,7 @@ jobs:
   scan-and-notify:
     name: 選股並推播 Telegram
     runs-on: ubuntu-latest
-    # 候選池（台股全市場約 2000 檔）全掃需要數分鐘，保留較大餘裕
+    # 候選池（台股約 2000 檔、美股全市場約 5500 檔）全掃需要數分鐘，保留較大餘裕
     timeout-minutes: 45
     steps:
       - name: 取出程式碼
