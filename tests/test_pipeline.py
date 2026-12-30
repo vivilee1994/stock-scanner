@@ -137,6 +137,29 @@ class IndicatorTests(unittest.TestCase):
         """空 DataFrame 不得拋出例外。"""
         self.assertEqual(indicators.swing_points(pd.DataFrame()), [])
 
+    def test_rsi_values_within_0_to_100(self) -> None:
+        """RSI 必須落在 0～100 之間，且 add_indicators 會補上 rsi 欄位。"""
+        frame = trend_frame()
+        values = indicators.rsi(frame["close"]).dropna()
+        self.assertFalse(values.empty)
+        self.assertTrue(((values >= 0.0) & (values <= 100.0)).all())
+        enriched = indicators.add_indicators(frame, ma_periods=(5, 10, 20, 60))
+        self.assertIn("rsi", enriched.columns)
+
+    def test_pivot_points_are_confirmed_only(self) -> None:
+        """pivot_points 只回傳右側已確認（confirmed=True）的轉折點。"""
+        frame = trend_frame()
+        pivots = indicators.pivot_points(frame)
+        self.assertGreater(len(pivots), 3)
+        self.assertTrue(all(bool(item["confirmed"]) for item in pivots))
+        positions = [int(item["position"]) for item in pivots]
+        self.assertEqual(positions, sorted(positions))
+        self.assertLess(max(positions), len(frame) - indicators.PIVOT_RIGHT)
+
+    def test_pivot_points_empty_input(self) -> None:
+        """空 DataFrame 不得拋出例外。"""
+        self.assertEqual(indicators.pivot_points(pd.DataFrame()), [])
+
 
 class SqueezeBreakoutTests(unittest.TestCase):
     """布林收斂突破（對齊 tw-stock-radar）的測試。"""
@@ -192,15 +215,64 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(step.checks[breakout_index][1])
 
     def test_indicator_step_has_no_bollinger(self) -> None:
-        """步驟 6 只檢核 KD 與 MACD，不得再出現布林通道。"""
+        """步驟 6 檢核 KD、MACD 與 RSI 過熱濾網，不得再出現布林通道。"""
         config = screener.TW_CONFIG
         frame = indicators.add_indicators(trend_frame(), ma_periods=config.ma_periods)
         step = pipeline._step_indicator(frame)
         labels = [label for label, _ in step.checks]
-        self.assertEqual(len(step.checks), 2)
+        self.assertEqual(len(step.checks), 3)
         self.assertTrue(any("KD" in label for label in labels))
         self.assertTrue(any("MACD" in label for label in labels))
+        self.assertTrue(any("RSI" in label for label in labels))
         self.assertFalse(any("布林" in label for label in labels))
+
+    def test_indicator_step_rsi_overbought_downgrades(self) -> None:
+        """RSI ≥ 70 時，步驟 6 的 RSI 檢核必須不成立並降為警戒。"""
+        data = pd.DataFrame(
+            {
+                "kd_k": [10.0, 50.0, 55.0],
+                "kd_d": [12.0, 40.0, 45.0],
+                "macd_hist": [0.1, 0.2, 0.3],
+                "rsi": [50.0, 55.0, 80.0],
+            }
+        )
+        step = pipeline._step_indicator(data)
+        self.assertFalse(step.checks[2][1])
+        self.assertEqual(step.status, pipeline.STATUS_WARN)
+
+        data["rsi"] = [50.0, 55.0, 60.0]
+        step_ok = pipeline._step_indicator(data)
+        self.assertTrue(step_ok.checks[2][1])
+        self.assertEqual(step_ok.status, pipeline.STATUS_PASS)
+
+    def test_trend_step_ignores_unconfirmed_pivots(self) -> None:
+        """步驟 1 只能採用 confirmed=True 的 pivot，未確認的轉折必須忽略。"""
+        pivots = [
+            {"type": "high", "position": 1, "price": 100.0, "confirmed": True},
+            {"type": "low", "position": 2, "price": 90.0, "confirmed": True},
+            {"type": "high", "position": 3, "price": 110.0, "confirmed": True},
+            {"type": "low", "position": 4, "price": 95.0, "confirmed": True},
+            # 未確認的頭（價格較低）：若被採用會讓「頭頭高」不成立
+            {"type": "high", "position": 5, "price": 80.0, "confirmed": False},
+        ]
+        step = pipeline._step_trend(pivots)
+        self.assertEqual(step.status, pipeline.STATUS_PASS)
+        self.assertTrue(step.checks[0][1])
+        self.assertTrue(step.checks[1][1])
+        self.assertIn("已確認", step.detail)
+
+    def test_position_step_uses_config_rise_limit(self) -> None:
+        """步驟 2 的「距近 60 日低點漲幅」上限必須讀取 MarketConfig.max_rise_from_low。"""
+        config = screener.US_CONFIG
+        frame = indicators.add_indicators(trend_frame(), ma_periods=config.ma_periods)
+        step = pipeline._step_position(frame, [], config)
+        self.assertEqual(len(step.checks), 4)
+        self.assertTrue(step.checks[3][1])
+        self.assertIn(f"≤ {config.max_rise_from_low:.0%}", step.checks[3][0])
+
+        strict = dataclasses.replace(config, max_rise_from_low=0.0)
+        step_strict = pipeline._step_position(frame, [], strict)
+        self.assertFalse(step_strict.checks[3][1])
 
     def test_evaluate_pipeline_returns_seven_steps(self) -> None:
         """完整檢核必須回傳 7 個步驟且不拋出例外。"""

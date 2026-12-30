@@ -1,4 +1,4 @@
-"""技術指標計算模組：SMA、ADX、布林通道、量能與斜率。
+"""技術指標計算模組：SMA、ADX、RSI、布林通道、量能、斜率與 confirmed pivot 轉折點。
 
 本模組為純函式計算，不涉及任何網路存取與選股判斷（判斷邏輯在 screener.py）。
 所有函式輸入皆為 fetcher.normalize_ohlcv 產生的 DataFrame，欄位為小寫：
@@ -39,6 +39,14 @@ MACD_SLOW: int = 20
 MACD_SIGNAL: int = 10
 #: 短線轉折波採用的均線週期（突破 5 均取底、跌破 5 均取頭）
 SWING_MA_PERIOD: int = 5
+#: RSI 週期（7 步進場檢核的過熱濾網：RSI < 70）
+RSI_PERIOD: int = 14
+#: RSI 過熱門檻（≥ 此值視為過熱，7 步檢核步驟 6 會降為警戒）
+RSI_OVERBOUGHT: float = 70.0
+#: pivot 轉折點左側比較的 K 棒數
+PIVOT_LEFT: int = 3
+#: pivot 轉折點右側比較的 K 棒數（同時是「已確認」所需的天數）
+PIVOT_RIGHT: int = 3
 
 
 # ---------------------------------------------------------------------------
@@ -228,6 +236,33 @@ def macd(
     return dif, dea, hist
 
 
+def rsi(series: pd.Series, period: int = RSI_PERIOD) -> pd.Series:
+    """計算相對強弱指標（RSI），採用 Wilder 平滑法。
+
+    公式：``RSI = 100 - 100 / (1 + 平均漲幅 / 平均跌幅)``；
+    只漲不跌時為 100、只跌不漲時為 0、完全沒波動時為 50。
+
+    Args:
+        series: 收盤價序列。
+        period: RSI 週期，預設 14。
+
+    Returns:
+        0～100 的 RSI 序列（前段資料不足處為 NaN）。
+    """
+    delta = series.diff()
+    gain = delta.clip(lower=0.0)
+    loss = (-delta).clip(lower=0.0)
+    alpha = 1.0 / float(period)
+    avg_gain = gain.ewm(alpha=alpha, adjust=False, min_periods=period).mean()
+    avg_loss = loss.ewm(alpha=alpha, adjust=False, min_periods=period).mean()
+    relative_strength = avg_gain / avg_loss.replace(0.0, np.nan)
+    result = 100.0 - 100.0 / (1.0 + relative_strength)
+    result = result.mask((avg_loss == 0.0) & (avg_gain > 0.0), 100.0)
+    result = result.mask((avg_gain == 0.0) & (avg_loss > 0.0), 0.0)
+    result = result.mask((avg_gain == 0.0) & (avg_loss == 0.0), 50.0)
+    return result
+
+
 def swing_points(df: pd.DataFrame, ma_period: int = SWING_MA_PERIOD) -> list[dict[str, object]]:
     """依「5 日均線轉折波」找出歷史轉折頭／底（含影線）。
 
@@ -295,6 +330,70 @@ def swing_points(df: pd.DataFrame, ma_period: int = SWING_MA_PERIOD) -> list[dic
     return result
 
 
+def pivot_points(
+    df: pd.DataFrame,
+    left: int = PIVOT_LEFT,
+    right: int = PIVOT_RIGHT,
+) -> list[dict[str, object]]:
+    """找出「已確認」的局部轉折點（pivot high／pivot low）。
+
+    判定方式：某一根 K 棒的高點同時大於左側 ``left`` 根與右側 ``right`` 根的高點，
+    且為該區間唯一最高價，即為 pivot high（低點同理為 pivot low）。
+    **只回傳右側已有 ``right`` 根 K 棒、已確認（confirmed=True）的轉折點**，
+    不會把還沒走完的轉折當成已成形的高低點。
+
+    Args:
+        df: 含 high / low 欄位的 OHLCV DataFrame。
+        left: 左側比較的 K 棒數，預設 3。
+        right: 右側比較的 K 棒數（同時是確認所需的天數），預設 3。
+
+    Returns:
+        依時間排序的轉折點清單，每筆為
+        ``{"type": "high"|"low", "position": int, "date": index 值, "price": float, "confirmed": True}``。
+    """
+    result: list[dict[str, object]] = []
+    if df.empty or "high" not in df.columns or "low" not in df.columns:
+        return result
+    if left < 1 or right < 1:
+        return result
+
+    highs = df["high"].to_numpy(dtype="float64")
+    lows = df["low"].to_numpy(dtype="float64")
+    dates = list(df.index)
+    total = len(df)
+
+    for position in range(left, total - right):
+        center_high = highs[position]
+        center_low = lows[position]
+        if np.isnan(center_high) or np.isnan(center_low):
+            continue
+        window_highs = highs[position - left : position + right + 1]
+        window_lows = lows[position - left : position + right + 1]
+        if not np.isfinite(window_highs).all() or not np.isfinite(window_lows).all():
+            continue
+        if center_high >= window_highs.max() and int((window_highs == center_high).sum()) == 1:
+            result.append(
+                {
+                    "type": "high",
+                    "position": position,
+                    "date": dates[position],
+                    "price": float(center_high),
+                    "confirmed": True,
+                }
+            )
+        elif center_low <= window_lows.min() and int((window_lows == center_low).sum()) == 1:
+            result.append(
+                {
+                    "type": "low",
+                    "position": position,
+                    "date": dates[position],
+                    "price": float(center_low),
+                    "confirmed": True,
+                }
+            )
+    return result
+
+
 # ---------------------------------------------------------------------------
 # 一次補齊所有欄位
 # ---------------------------------------------------------------------------
@@ -307,6 +406,7 @@ def add_indicators(
     slope_window: int = SLOPE_WINDOW,
     bb_period: int = BB_PERIOD,
     bb_std: float = BB_STD,
+    rsi_period: int = RSI_PERIOD,
 ) -> pd.DataFrame:
     """在 OHLCV DataFrame 上一次補齊選股與繪圖所需的全部指標欄位。
 
@@ -314,6 +414,7 @@ def add_indicators(
         - ``ma{p}``：各週期簡單移動平均（依 ma_periods）
         - ``slope_ma{p}``：各週期均線斜率（%/日）
         - ``adx``：ADX(adx_period)
+        - ``rsi``：RSI(rsi_period)（7 步檢核步驟 6 的過熱濾網）
         - ``bb_upper`` / ``bb_mid`` / ``bb_lower``：布林通道
         - ``bb_width``：布林寬度 ``(上軌-下軌)/中軌*100``（%）
         - ``kd_k`` / ``kd_d``：KD(5,3,3)（7 步檢核用）
@@ -332,6 +433,7 @@ def add_indicators(
         slope_window: 斜率窗口。
         bb_period: 布林通道週期。
         bb_std: 布林通道標準差倍數。
+        rsi_period: RSI 週期。
 
     Returns:
         帶有上述指標欄位的新 DataFrame（不修改輸入）。
@@ -343,6 +445,7 @@ def add_indicators(
         out[f"slope_ma{period}"] = slope_percent(out[f"ma{period}"], slope_window)
 
     out["adx"] = adx(out, adx_period)
+    out["rsi"] = rsi(out["close"], rsi_period)
 
     k_value, d_value = kd(out)
     out["kd_k"] = k_value

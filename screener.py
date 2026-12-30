@@ -117,6 +117,10 @@ class MarketConfig:
         turns_up_ma: ``turn_up`` 模式使用的均線（美股 MA20）。
         turn_up_lookback: ``turn_up`` 模式比對「先前斜率」的回看日數。
         min_turnover: 20 日均成交金額門檻（台股為台幣、美股為美元）。
+        min_price: 股價下限（必備條件：台股 > 10 元、美股 > 5 美元）。
+        max_rise_from_low: 7 步檢核步驟 2 的「距近 60 日低點漲幅」上限（台股 0.45、美股 0.50）。
+        volume_breakout_move_min: 爆量突破的漲幅門檻（3%）。
+        volume_breakout_vol_mult: 爆量突破的量能倍數門檻（20 日均量 2 倍）。
         adx_threshold: ADX 門檻（規則：> 20）。
         compress_width_max: 均線壓縮最大寬度（6%）。
         breakout_vol_mult: 突破量能倍數（1.5 倍 20 日均量）。
@@ -152,6 +156,10 @@ class MarketConfig:
     turns_up_ma: int = 20
     turn_up_lookback: int = 3
     min_turnover: float = 0.0
+    min_price: float = 0.0
+    max_rise_from_low: float = 0.5
+    volume_breakout_move_min: float = 3.0
+    volume_breakout_vol_mult: float = 2.0
     adx_threshold: float = 20.0
     compress_width_max: float = 0.06
     breakout_vol_mult: float = 1.5
@@ -182,7 +190,7 @@ class MarketConfig:
         return longest + indicators.SLOPE_WINDOW + indicators.ADX_PERIOD + 5
 
 
-#: 台股參數：均線 5/10/20/60，流動性門檻 5000 萬台幣
+#: 台股參數：均線 5/10/20/60，流動性門檻 5000 萬台幣、股價 > 10 元
 TW_CONFIG = MarketConfig(
     market=MARKET_TW,
     ma_periods=(5, 10, 20, 60),
@@ -193,9 +201,12 @@ TW_CONFIG = MarketConfig(
     compress_mas=(5, 10, 20, 60),
     bottom_mode="compress",
     min_turnover=50_000_000.0,
+    min_price=10.0,
+    max_rise_from_low=0.45,
 )
 
-#: 美股參數：均線 5/10/20 排列、MA50（季線）多空分界、MA200 年線濾網，流動性門檻 2000 萬美元
+#: 美股參數：均線 5/10/20 排列、MA50（季線）多空分界、MA200 年線濾網，
+#: 流動性門檻 2000 萬美元、股價 > 5 美元
 US_CONFIG = MarketConfig(
     market=MARKET_US,
     ma_periods=(5, 10, 20, 50, 200),
@@ -207,6 +218,8 @@ US_CONFIG = MarketConfig(
     bottom_mode="turn_up",
     turns_up_ma=20,
     min_turnover=20_000_000.0,
+    min_price=5.0,
+    max_rise_from_low=0.50,
     long_ma_filter=True,
 )
 
@@ -412,7 +425,7 @@ def check_bottom_rise(df: pd.DataFrame, cfg: MarketConfig) -> list[str]:
     """多方「低檔起漲」。
 
     台股：MA5/10/20/60 四線寬度 ≤ 6%、收盤站上全部均線、量 > 20 日均量 1.5 倍。
-    美股：MA20 走平轉上、收盤站上 MA50、量 > 20 日均量 1.5 倍。
+    美股：MA20 走平轉上、MA5 > MA10、收盤站上 MA50、量 > 20 日均量 1.5 倍。
 
     Args:
         df: 已計算指標的 DataFrame。
@@ -444,17 +457,20 @@ def check_bottom_rise(df: pd.DataFrame, cfg: MarketConfig) -> list[str]:
             ]
         )
 
-    # 美股：MA20 走平轉上
+    # 美股：MA20 走平轉上 + 短均線確認（MA5 > MA10）
     ma_period = cfg.turns_up_ma
     slope_now = _value(df, f"slope_ma{ma_period}")
     slope_prev = _value(df, f"slope_ma{ma_period}", -(cfg.turn_up_lookback + 1))
     support = _value(df, f"ma{cfg.support_ma}")
+    fast, mid, _slow = cfg.align_mas
+    ma_fast, ma_mid = _value(df, f"ma{fast}"), _value(df, f"ma{mid}")
     return _all_true(
         [
             (
                 f"MA{ma_period}走平轉上（斜率{slope_prev:.2f}%→{slope_now:.2f}%/日）",
                 slope_now > 0.0 and slope_prev <= 0.0,
             ),
+            (f"MA{fast}>MA{mid}（{ma_fast:.2f}>{ma_mid:.2f}）", ma_fast > ma_mid),
             (f"收盤{close:.2f}站上MA{cfg.support_ma}{support:.2f}", close > support),
             (vol_label, vol_ok),
         ]
@@ -466,7 +482,7 @@ def check_pullback_buy(df: pd.DataFrame, cfg: MarketConfig) -> list[str]:
 
     共同條件：回檔守支撐均線且不破前低、縮量回檔、量 > 回檔均量 1.2 倍。
     台股再加：紅K 收復 MA5、突破前日高。
-    美股再加：收盤 > 前日高、漲幅 > 2%。
+    美股再加：收盤 > 前日高、漲幅 > 2%、收盤 > MA5。
 
     Args:
         df: 已計算指標的 DataFrame。
@@ -521,8 +537,10 @@ def check_pullback_buy(df: pd.DataFrame, cfg: MarketConfig) -> list[str]:
         conditions.append((f"突破前日高{prev_high:.2f}", close > prev_high))
     else:
         change_pct = _value(df, "change_pct")
+        fast_ma = _value(df, f"ma{cfg.align_mas[0]}")
         conditions.append((f"收盤{close:.2f}>前日高{prev_high:.2f}", close > prev_high))
         conditions.append((f"漲幅{change_pct:.2f}%>{cfg.move_min:.0f}%", change_pct > cfg.move_min))
+        conditions.append((f"收盤{close:.2f}>MA{cfg.align_mas[0]}{fast_ma:.2f}", close > fast_ma))
 
     conditions.append(
         (
@@ -686,13 +704,35 @@ def is_bollinger_squeeze_breakout(df: pd.DataFrame, cfg: MarketConfig) -> bool:
     return close_position >= cfg.squeeze_close_pos
 
 
+def is_volume_breakout(df: pd.DataFrame, cfg: MarketConfig) -> bool:
+    """判斷是否為「爆量突破」：當日漲幅 > 3% 且成交量 > 20 日均量 2 倍。
+
+    門檻由 ``MarketConfig`` 的 ``volume_breakout_move_min``（預設 3%）與
+    ``volume_breakout_vol_mult``（預設 2 倍）控制，是「隔日沖候選」的成立條件之一。
+
+    Args:
+        df: 已計算指標的 DataFrame（需有 ``change_pct`` 與 ``vol_mult``）。
+        cfg: 市場參數。
+
+    Returns:
+        符合時為 True。
+    """
+    change_pct = _value(df, "change_pct")
+    vol_mult = _value(df, "vol_mult")
+    if pd.isna(change_pct) or pd.isna(vol_mult):
+        return False
+    return bool(
+        change_pct > cfg.volume_breakout_move_min and vol_mult > cfg.volume_breakout_vol_mult
+    )
+
+
 def build_tags(category: str, df: pd.DataFrame, cfg: MarketConfig) -> list[str]:
     """依規則產生候選標籤。
 
     規則定義：
-    - 隔日沖候選：符合「回後買上漲」或「低檔起漲」或布林收斂突破。
-    - 當沖候選（做多）：符合「多頭排列」且當日漲幅 > 2% 且量 > 1.5 倍均量。
-    - 當沖候選（做空）：符合「高檔起跌」或「月線壓力」且當日跌幅 > 2% 且量放大。
+    - 隔日沖候選：符合「回後買上漲」或「低檔起漲」或布林收斂突破或爆量突破。
+    - 當沖候選（做多）：符合「多頭排列」且當日漲幅 > 2% 且量 > 1.5 倍均量且收盤 > 前日高。
+    - 當沖候選（做空）：符合「高檔起跌」或「月線壓力」且當日跌幅 > 2% 且量放大且收盤 < 前日低。
 
     Args:
         category: 此 Signal 所屬分類。
@@ -703,23 +743,33 @@ def build_tags(category: str, df: pd.DataFrame, cfg: MarketConfig) -> list[str]:
         候選標籤清單（可能為空）。
     """
     tags: list[str] = []
+    close = _value(df, "close")
     change_pct = _value(df, "change_pct")
     vol_mult = _value(df, "vol_mult")
+    prev_high = _value(df, "high", -2)
+    prev_low = _value(df, "low", -2)
 
     squeeze_breakout = is_bollinger_squeeze_breakout(df, cfg)
-    if category in (CATEGORY_PULLBACK_BUY, CATEGORY_BOTTOM_RISE) or squeeze_breakout:
+    volume_breakout = is_volume_breakout(df, cfg)
+    if category in (CATEGORY_PULLBACK_BUY, CATEGORY_BOTTOM_RISE) or squeeze_breakout or volume_breakout:
         tags.append(TAG_NEXT_DAY)
 
     if (
         category == CATEGORY_BULL_ALIGN
         and change_pct > cfg.tag_move_min
         and vol_mult > cfg.tag_volume_mult
+        and close > prev_high
     ):
         tags.append(TAG_DAYTRADE_LONG)
 
     prev_volume = _value(df, "volume", -2)
     volume_expand = prev_volume > 0.0 and _value(df, "volume") > prev_volume * cfg.tag_volume_expand
-    if category in (CATEGORY_HIGH_BREAK_DOWN, CATEGORY_MONTHLY_PRESSURE) and change_pct < -cfg.tag_move_min and volume_expand:
+    if (
+        category in (CATEGORY_HIGH_BREAK_DOWN, CATEGORY_MONTHLY_PRESSURE)
+        and change_pct < -cfg.tag_move_min
+        and volume_expand
+        and close < prev_low
+    ):
         tags.append(TAG_DAYTRADE_SHORT)
 
     return tags
@@ -769,6 +819,7 @@ def evaluate_signals(
     1. K 棒數量足夠計算所有指標。
     2. ADX(14) > 20。
     3. 20 日均成交金額 ≥ 市場流動性門檻。
+    4. 股價 > 市場股價下限（台股 10 元、美股 5 美元，``MarketConfig.min_price``）。
 
     再加一道 7 步進場檢核（``pipeline.py``）：多方分類的訊號必須決策為
     ``GO`` 或 ``等待`` 才輸出（見 :func:`passes_pipeline_gate`）。
@@ -798,6 +849,8 @@ def evaluate_signals(
         change_pct = _value(df, "change_pct")
         vol_mult = _value(df, "vol_mult")
         if pd.isna(close) or pd.isna(change_pct):
+            return []
+        if not close > config.min_price:
             return []
 
         pipeline_result: "pipeline.PipelineResult | None" = None

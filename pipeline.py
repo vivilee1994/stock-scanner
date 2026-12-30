@@ -3,14 +3,17 @@
 把參考專案 ``jason850802/Taiwan-and-USA-Stock-AI-Analyst-V4`` 的 7 步進場 pipeline
 機械化為可重複執行的**純 Boolean（數值）**檢核，全程**不使用任何 AI 判斷**，
 也**不使用布林通道**（朱家泓的主軸是均線、K 線與量能），只讀取
-``indicators.add_indicators`` 已算好的欄位與 5 日均線轉折波：
+``indicators.add_indicators`` 已算好的欄位、5 日均線轉折波與 confirmed pivot：
 
-1. 趨勢研判：頭頭高＋底底高＝多頭、頭頭低＋底底低＝空頭、其餘盤整。
-2. 當下位置：回檔 1/2 法則、是否破前低、連漲日數、距近 60 日低點漲幅。
+1. 趨勢研判：頭頭高＋底底高＝多頭、頭頭低＋底底低＝空頭、其餘盤整
+   （使用 ``indicators.pivot_points`` 的 confirmed pivot，不用未確認的轉折）。
+2. 當下位置：回檔 1/2 法則、是否破前低、連漲日數、距近 60 日低點漲幅
+   ≤ ``MarketConfig.max_rise_from_low``（台股 45%、美股 50%）。
 3. K 線轉折：關鍵進場 K 線「價漲 > 2%、攻擊量、線實、突破 MA5 且過前日高」。
 4. 均線架構：均線多頭排列、斜率為正、收盤站上支撐均線、扣低抵高。
 5. 量價關係：攻擊量（> 昨量 1.3 倍 **或** > 5 日均量 1.2 倍）、價漲量增、避開高檔爆量收跌。
-6. 指標：KD(5,3,3) 三擇一、MACD(10,20,10) 柱狀體走強。
+6. 指標：KD(5,3,3) 三擇一、MACD(10,20,10) 柱狀體走強、RSI(14) < 70 未過熱
+   （ADX > 20 已是必備條件，不再重複當步驟，改成有過濾力的 RSI 過熱濾網）。
 7. 決策彙總：輸出 ``GO``／``等待``／``NO-GO``、評分與停損雙軌
    （進場價 −5%、收盤跌破關鍵均線）。
 
@@ -44,11 +47,9 @@ ATTACK_VOLUME_PREV_MULT: float = 1.3
 ATTACK_VOLUME_MA5_MULT: float = 1.2
 #: 連漲達 N 日視為追高（做多戒律 2）
 UP_STREAK_WARN_DAYS: int = 3
-#: 距近 N 日低點漲幅達 100% 視為高檔（淘汰法 #5）
-RISE_FROM_LOW_WARN_PCT: float = 100.0
 #: 回檔 1/2 法則：回檔幅度 < 前波漲幅 1/2 視為弱勢回檔
 WEAK_RETRACE_RATIO: float = 0.5
-#: 距低點漲幅的回看日數
+#: 距低點漲幅的回看日數（距近 60 日低點漲幅門檻見 ``MarketConfig.max_rise_from_low``）
 LOW_LOOKBACK_DAYS: int = 60
 #: 固定停損比例（進場價 −5%）
 STOP_LOSS_PCT: float = 0.05
@@ -169,23 +170,27 @@ def _value(df: pd.DataFrame, column: str, offset: int = -1) -> float:
 # ---------------------------------------------------------------------------
 
 
-def _step_trend(swings: Sequence[dict[str, object]]) -> StepResult:
+def _step_trend(pivots: Sequence[dict[str, object]]) -> StepResult:
     """步驟 1：趨勢研判（頭頭高＋底底高＝多頭）。
 
+    只採用 ``indicators.pivot_points`` 的 **confirmed pivot**（右側已確認），
+    未確認的最近轉折不列入比較。
+
     Args:
-        swings: ``indicators.swing_points`` 的轉折點清單。
+        pivots: ``indicators.pivot_points`` 的已確認轉折點清單。
 
     Returns:
         步驟 1 的檢核結果。
     """
-    highs = [item for item in swings if item["type"] == "high"]
-    lows = [item for item in swings if item["type"] == "low"]
+    confirmed = [item for item in pivots if bool(item.get("confirmed", False))]
+    highs = [item for item in confirmed if item["type"] == "high"]
+    lows = [item for item in confirmed if item["type"] == "low"]
     if len(highs) < 2 or len(lows) < 2:
         return StepResult(
             index=1,
             name=STEP_NAMES[0],
             status=STATUS_SKIP,
-            detail="轉折點不足（需至少 2 個頭與 2 個底）",
+            detail="已確認的 pivot 轉折點不足（需至少 2 個頭與 2 個底）",
         )
 
     last_high, prev_high = float(highs[-1]["price"]), float(highs[-2]["price"])
@@ -203,7 +208,8 @@ def _step_trend(swings: Sequence[dict[str, object]]) -> StepResult:
 
     detail = (
         f"{trend}：頭 {prev_high:.2f} → {last_high:.2f}、"
-        f"底 {prev_low:.2f} → {last_low:.2f}（MA{indicators.SWING_MA_PERIOD} 轉折波）"
+        f"底 {prev_low:.2f} → {last_low:.2f}"
+        f"（pivot 左 {indicators.PIVOT_LEFT} 右 {indicators.PIVOT_RIGHT}，已確認）"
     )
     return StepResult(index=1, name=STEP_NAMES[0], status=status, detail=detail, checks=checks)
 
@@ -229,12 +235,16 @@ def _up_streak(df: pd.DataFrame) -> int:
     return streak
 
 
-def _step_position(df: pd.DataFrame, swings: Sequence[dict[str, object]]) -> StepResult:
+def _step_position(df: pd.DataFrame, swings: Sequence[dict[str, object]], config: "MarketConfig") -> StepResult:
     """步驟 2：當下位置（回檔 1/2 法則、破前低、連漲、距低點漲幅）。
+
+    距近 60 日低點漲幅上限由 ``MarketConfig.max_rise_from_low`` 控制
+    （台股 45%、美股 50%），超過即視為已追高。
 
     Args:
         df: 已計算指標的 DataFrame。
-        swings: ``indicators.swing_points`` 的轉折點清單。
+        swings: ``indicators.swing_points`` 的轉折點清單（回檔 1/2 法則用）。
+        config: 市場參數（讀取 ``max_rise_from_low``）。
 
     Returns:
         步驟 2 的檢核結果。
@@ -243,6 +253,8 @@ def _step_position(df: pd.DataFrame, swings: Sequence[dict[str, object]]) -> Ste
     lookback = max(1, min(LOW_LOOKBACK_DAYS, len(df)))
     low_n = float(df["low"].iloc[-lookback:].min())
     rise_pct = (close - low_n) / low_n * 100.0 if low_n > 0 else float("nan")
+    rise_limit_pct = config.max_rise_from_low * 100.0
+    rise_ok = rise_pct == rise_pct and rise_pct <= rise_limit_pct
     up_streak = _up_streak(df)
 
     highs = [item for item in swings if item["type"] == "high"]
@@ -270,10 +282,10 @@ def _step_position(df: pd.DataFrame, swings: Sequence[dict[str, object]]) -> Ste
         ("回檔未跌破前波起漲低點", not broke_prev_low),
         (f"連漲 {up_streak} 日未達 {UP_STREAK_WARN_DAYS} 日（未追高）", up_streak < UP_STREAK_WARN_DAYS),
         (
-            f"距近 {lookback} 日低點漲幅 {rise_pct:.0f}% 未達 {RISE_FROM_LOW_WARN_PCT:.0f}%（非高檔）"
+            f"距近 {lookback} 日低點漲幅 {rise_pct:.0f}% ≤ {rise_limit_pct:.0f}%（未追高）"
             if rise_pct == rise_pct
-            else "距低點漲幅未達高檔門檻",
-            rise_pct == rise_pct and rise_pct < RISE_FROM_LOW_WARN_PCT,
+            else f"距近 {lookback} 日低點漲幅 ≤ {rise_limit_pct:.0f}%",
+            rise_ok,
         ),
     )
 
@@ -286,9 +298,12 @@ def _step_position(df: pd.DataFrame, swings: Sequence[dict[str, object]]) -> Ste
     else:
         status = STATUS_WARN
         detail = "強勢回檔或無回檔資料，需等站回關鍵均線再評估"
-    if status == STATUS_PASS and (up_streak >= UP_STREAK_WARN_DAYS or rise_pct >= RISE_FROM_LOW_WARN_PCT):
+    if status == STATUS_PASS and (up_streak >= UP_STREAK_WARN_DAYS or not rise_ok):
         status = STATUS_WARN
-        detail = f"{detail}；但已追高或位處高檔（連漲 {up_streak} 日、距低點 {rise_pct:.0f}%）"
+        detail = (
+            f"{detail}；但已追高或位處高檔（連漲 {up_streak} 日、"
+            f"距低點 {rise_pct:.0f}% > 上限 {rise_limit_pct:.0f}%）"
+        )
 
     return StepResult(index=2, name=STEP_NAMES[1], status=status, detail=detail, checks=checks)
 
@@ -433,13 +448,15 @@ def _step_volume(df: pd.DataFrame) -> StepResult:
 
 
 def _step_indicator(df: pd.DataFrame) -> StepResult:
-    """步驟 6：指標（KD(5,3,3)、MACD(10,20,10)）。
+    """步驟 6：指標（KD(5,3,3)、MACD(10,20,10)、RSI(14) 過熱濾網）。
 
     朱家泓的指標只用 KD 與 MACD，**不使用布林通道**（布林通道屬
     ``tw-stock-radar`` 的條件，已從本流程移除）。
+    ADX(14) > 20 已是所有訊號的必備條件，不再重複當步驟；改成有過濾力的
+    「RSI(14) < 70 未過熱」作為第三步檢核（過熱會把整步降為警戒）。
 
     Args:
-        df: 已計算指標的 DataFrame。
+        df: 已計算指標的 DataFrame（需有 ``kd_k``／``kd_d``／``macd_hist``／``rsi``）。
 
     Returns:
         步驟 6 的檢核結果。
@@ -450,23 +467,35 @@ def _step_indicator(df: pd.DataFrame) -> StepResult:
     d_prev = _value(df, "kd_d", -2)
     hist = _value(df, "macd_hist")
     hist_prev = _value(df, "macd_hist", -2)
+    rsi_value = _value(df, "rsi")
 
     k_up = k > k_prev
     golden_cross = k_prev <= d_prev and k > d
     kd_long_ok = (k > d) or k_up or golden_cross
     kd_bearish = (k < d) and not k_up
     macd_ok = hist > hist_prev
+    rsi_ok = rsi_value == rsi_value and rsi_value < indicators.RSI_OVERBOUGHT
 
     checks = (
         ("KD(5,3,3)：K > D、K 向上、黃金交叉三擇一", kd_long_ok),
         ("MACD(10,20,10)：柱狀體較前日走強（紅柱延長／綠柱縮短）", macd_ok),
+        (
+            f"RSI({indicators.RSI_PERIOD}) < {indicators.RSI_OVERBOUGHT:.0f} 未過熱（實際 {rsi_value:.1f}）"
+            if rsi_value == rsi_value
+            else f"RSI({indicators.RSI_PERIOD}) < {indicators.RSI_OVERBOUGHT:.0f} 未過熱",
+            rsi_ok,
+        ),
     )
-    if kd_long_ok and macd_ok:
-        status, detail = STATUS_PASS, f"指標同向偏多（K={k:.1f}、D={d:.1f}、柱狀體 {hist:+.3f}）"
+    rsi_text = f"RSI {rsi_value:.1f}" if rsi_value == rsi_value else "RSI 無法計算"
+    if kd_long_ok and macd_ok and rsi_ok:
+        status = STATUS_PASS
+        detail = f"指標同向偏多（K={k:.1f}、D={d:.1f}、柱狀體 {hist:+.3f}、{rsi_text}）"
     elif kd_bearish and not macd_ok:
-        status, detail = STATUS_FAIL, "指標轉弱（KD 空排且 K 向下、MACD 柱狀體走弱）"
+        status = STATUS_FAIL
+        detail = f"指標轉弱（KD 空排且 K 向下、MACD 柱狀體走弱、{rsi_text}）"
     else:
-        status, detail = STATUS_WARN, f"指標分歧（K={k:.1f}、D={d:.1f}、柱狀體 {hist:+.3f}）"
+        status = STATUS_WARN
+        detail = f"指標分歧或已過熱（K={k:.1f}、D={d:.1f}、柱狀體 {hist:+.3f}、{rsi_text}）"
 
     return StepResult(index=6, name=STEP_NAMES[5], status=status, detail=detail, checks=checks)
 
@@ -560,9 +589,10 @@ def evaluate_pipeline(df: pd.DataFrame, config: "MarketConfig") -> PipelineResul
             return _empty_result(config, "資料不足，無法進行 7 步檢核")
 
         swings = indicators.swing_points(df)
+        pivots = indicators.pivot_points(df)
         steps: list[StepResult] = [
-            _step_trend(swings),
-            _step_position(df, swings),
+            _step_trend(pivots),
+            _step_position(df, swings, config),
             _step_kline(df, config),
             _step_ma(df, config),
             _step_volume(df),
