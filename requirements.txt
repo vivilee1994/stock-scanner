@@ -1,0 +1,9 @@
+# 美股＋台股技術分析多空選股系統｜套件需求
+# 全部為免費開源套件，無需任何 API Key（僅 Telegram Bot 需要免費的 Bot Token）
+streamlit>=1.50.0
+yfinance>=0.2.50
+pandas>=2.2.0
+numpy>=1.26.0
+plotly>=5.20.0
+requests>=2.31.0
+PyYAML>=6.0.1

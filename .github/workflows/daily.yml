@@ -1,0 +1,74 @@
+name: 每日選股推播
+
+# 時區換算：GitHub Actions 的 cron 一律是 UTC。
+#   台股：台北時間 14:30（收盤後 1 小時）＝ UTC 06:30，週一～週五
+#   美股：台北時間隔日 05:30（美股收盤後）＝ UTC 前一日 21:30，週日～週四
+#         （UTC 週日 21:30 → 台北週一 05:30，對應美股週五收盤）
+# 註：GitHub Actions 的排程可能延遲數分鐘至十數分鐘，屬正常現象。
+on:
+  schedule:
+    - cron: "30 6 * * 1-5"
+    - cron: "30 21 * * 0-4"
+  workflow_dispatch:
+    inputs:
+      market:
+        description: "要掃描的市場"
+        required: false
+        default: "both"
+        type: choice
+        options:
+          - both
+          - tw
+          - us
+      no_push:
+        description: "只跑選股不推播（測試用）"
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  scan-and-notify:
+    name: 選股並推播 Telegram
+    runs-on: ubuntu-latest
+    # 候選池（台股全市場約 2000 檔）全掃需要數分鐘，保留較大餘裕
+    timeout-minutes: 45
+    steps:
+      - name: 取出程式碼
+        uses: actions/checkout@v4
+
+      - name: 安裝 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: 安裝套件
+        run: pip install -r requirements.txt
+
+      - name: 執行單元測試
+        run: python -m unittest discover -s tests -v
+
+      - name: 判斷要掃描的市場
+        id: pick
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "market=${{ github.event.inputs.market }}" >> "$GITHUB_OUTPUT"
+            echo "no_push=${{ github.event.inputs.no_push }}" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event.schedule }}" = "30 6 * * 1-5" ]; then
+            echo "market=tw" >> "$GITHUB_OUTPUT"
+            echo "no_push=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "market=us" >> "$GITHUB_OUTPUT"
+            echo "no_push=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 執行選股並推播
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TZ: Asia/Taipei
+        run: |
+          python screener.py \
+            --market "${{ steps.pick.outputs.market }}" \
+            --settings settings.yaml \
+            ${{ steps.pick.outputs.no_push == 'true' && '--no-push' || '' }}

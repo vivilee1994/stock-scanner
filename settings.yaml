@@ -1,0 +1,104 @@
+# ---------------------------------------------------------------------------
+# TW stock / US stock screener｜自選股設定檔
+# 格式：watchlist -> 市場代碼（tw / us）-> {股票代碼: 顯示名稱}
+#   - 台股上市請寫 2330.TW，上櫃請寫 6488.TWO（只寫 2330 會自動補 .TW）
+#   - 美股直接寫代碼（AAPL）
+# 這個檔案同時被 Streamlit 頁面與 GitHub Actions 每日推播讀取，
+# 在頁面上編輯自選股後按「儲存」也會寫回這裡。
+# ---------------------------------------------------------------------------
+
+watchlist:
+  tw:
+    "2330.TW": 台積電
+    "2317.TW": 鴻海
+    "2454.TW": 聯發科
+    "2308.TW": 台達電
+    "2382.TW": 廣達
+    "2357.TW": 華碩
+    "2379.TW": 瑞昱
+    "3711.TW": 日月光投控
+    "3008.TW": 大立光
+    "6669.TW": 緯穎
+    "2881.TW": 富邦金
+    "2882.TW": 國泰金
+    "2884.TW": 玉山金
+    "2886.TW": 兆豐金
+    "2891.TW": 中信金
+    "1301.TW": 台塑
+    "1303.TW": 南亞
+    "6505.TW": 台塑化
+    "2603.TW": 長榮
+    "2609.TW": 陽明
+    "2615.TW": 萬海
+    "2412.TW": 中華電
+    "1216.TW": 統一
+    "2207.TW": 和泰車
+  us:
+    AAPL: 蘋果
+    MSFT: 微軟
+    NVDA: 輝達
+    AMZN: 亞馬遜
+    GOOGL: Alphabet
+    META: Meta
+    TSLA: 特斯拉
+    AVGO: 博通
+    AMD: 超微
+    TSM: 台積電ADR
+    NFLX: 網飛
+    COST: 好市多
+    JPM: 摩根大通
+    V: Visa
+    MA: 萬事達卡
+    UNH: 聯合健康
+    XOM: 埃克森美孚
+    JNJ: 嬌生
+    WMT: 沃爾瑪
+    PG: 寶僑
+    HD: 家得寶
+    ORCL: 甲骨文
+    CRM: Salesforce
+    ADBE: Adobe
+
+# ---------------------------------------------------------------------------
+# 候選池（自動擴充每日掃描範圍；上面的自選股清單永遠優先、一定會掃）
+#   - 美股：yfinance 內建 screener 抓當日熱門／強勢股（100% 用 yfinance）
+#   - 台股：TWSE／TPEx 公開清單的公司代號（只取代號與名稱，價格仍由 yfinance 抓）
+#   - 全部關掉：把 enabled 改成 false，或執行時加 --universe off
+# ---------------------------------------------------------------------------
+universe:
+  enabled: true
+  # 美股：可用的 screener 名稱見 yfinance.screener（most_actives、day_gainers、
+  # growth_technology_stocks、undervalued_large_caps、small_cap_gainers、
+  # aggressive_small_caps、undervalued_growth_stocks、most_shorted_stocks…）
+  us_screeners:
+    - most_actives
+    - day_gainers
+    - growth_technology_stocks
+    - undervalued_large_caps
+    - small_cap_gainers
+  us_screen_count: 250      # 每個 screener 取幾檔（Yahoo 端上限約 250）
+  # 台股：listed=上市（約 1100 檔）、otc=上櫃（約 900 檔）
+  tw_markets:
+    - listed
+    - otc
+  cache_hours: 24           # 候選池代號清單快取時數
+  top_n: 20                 # 完整版（push.style: full）與終端機輸出上限（0=不限制）
+
+# ---------------------------------------------------------------------------
+# Telegram 推播格式
+#   - style: compact = 精簡版（一檔一行、六個分類各自一區，推薦）
+#            一行只印「代碼 名稱 🎯分數 📜期貨」，不含收盤價／漲幅／ADX
+#            full    = 完整版（含收盤價／漲幅／ADX、「觸發」條件與 7 步檢核、候選標籤）
+#   - per_category: 精簡版「每個分類」與「每個候選標籤」最多列幾筆（0=不限制）
+#   - show_empty: 沒有訊號的分類是否也列出來
+#   - show_tags: 精簡版是否把候選標籤（隔日沖候選／當沖候選）各自獨立成一區（false=只在分類區塊）
+#   - show_futures: 精簡版是否把「有個股期貨」的個股另外獨立成一區（台股才有；每一行仍會標 📜期貨）
+#   - 精簡版排序：多方依 7 步分數、空方依 ADX，由高到低（同分再比漲跌幅絕對值）
+#   - 指令列的 --top N 在精簡版代表「每類最多 N 筆」
+# ---------------------------------------------------------------------------
+push:
+  style: compact
+  per_category: 5
+  show_empty: false
+  show_tags: true
+  show_futures: true

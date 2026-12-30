@@ -1,0 +1,21 @@
+# 環境變數與密鑰
+.env
+.streamlit/secrets.toml
+secrets.toml
+
+# 資料快取與產出
+.cache/
+*.pkl
+*.parquet
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# 系統
+.DS_Store
+Thumbs.db
